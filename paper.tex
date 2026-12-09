@@ -1,0 +1,276 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage[hidelinks]{hyperref}
+\usepackage{authblk}
+
+\title{A depth-truncated kinetic method for long-range interacting systems}
+\author[1]{Fan Li}
+\affil[1]{56213760@qq.com}
+\date{\today}
+
+\newcommand{\eps}{\varepsilon}
+\newcommand{\R}{\mathbb{R}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Kinetic simulation methods typically assume either molecular chaos (the direct simulation Monte Carlo method) or no collisions (the Vlasov / mean-field approximation). Neither is well suited to long-range interacting systems, where collective behaviour and discrete granularity are both important. We present a depth-truncated kinetic hierarchy in which the zeroth order is set by the potential range---binary collisions for hard potentials, the Vlasov mean field for soft potentials---and each successive depth adds the next layer of correlation back explicitly. The construction rests on an exact whole-component decomposition of the many-body evolution, a centering operation that removes the factorised part, and an Ewald-style splitting of the potential into a smooth long-range part (an $O(N)$ fast-Fourier-transform mean field) and a short-range core (discrete collisions / ternary corrections). The method is verified against molecular dynamics: for a hard potential the depth-1 (Enskog) correction reduces the collision-rate error from 26.8\% to 8.6\% with no free parameters, and for a soft potential the depth-2 (ternary) correction reduces the density-relaxation error fourfold compared with the bare mean field. The method scales sublinearly on GPU and is demonstrated on five long-range problems. Limitations, including the unresolved depth-versus-error rate, are discussed.
+\end{abstract}
+
+\section{Introduction}
+
+Systems with long-range interactions---soft matter, charged colloids, dipolar fluids, and self-assembling structures---are ubiquitous in chemistry and materials science \cite{CDR09,Levin14}. Simulating them is difficult because collective behaviour and discrete granularity are simultaneously important, and neither of the two standard kinetic approximations captures both.
+
+The direct simulation Monte Carlo (DSMC) method \cite{Bird94} assumes molecular chaos: particles collide pairwise and independently, an assumption exact only for dilute short-range gases. The Vlasov (mean-field) description \cite{Vlasov38} captures collective forces but discards the discrete part of the interaction, which becomes important at finite density. The Enskog correction \cite{Chapman70} restores the pair correlation at contact, but only rescales the collision rate. Ewald summation \cite{Ewald21} splits a long-range potential into a smooth part and a short-range core---but as a static electrostatics device, not as a dynamical simulation hierarchy.
+
+A rigorous foundation for the collision-based picture is the Boltzmann--Grad limit \cite{Lanford75}, and a recent proof for stable radial potentials \cite{OpenAI26} organises the many-body evolution into whole interaction components, showing that centering---subtracting the factorised part---makes the residual correlation non-percolating. We translate this analytical structure into a practical numerical hierarchy.
+
+For long-range systems an additional complication arises: rather than thermalising, they relax to long-lived quasi-stationary states (QSS) \cite{LB67,Antoni95,CDR09,Levin14}. The QSS is described by Lynden-Bell's theory of violent relaxation \cite{LB67}, but the relaxation is incomplete---the QSS depends on the initial condition beyond the conserved energy \cite{Konishi15,Teles25,AntoniazziPRL07,AntoniazziPRE07}. This remains an active open problem.
+
+\section{Method}
+
+We consider $N$ identical particles of unit mass in a periodic box, interacting through a radial pair potential $\Phi$ of characteristic width $\eps$ (the interaction range). We seek a kinetic description whose computational cost is set by the number of discrete events, not by the full pairwise force, and which reduces to known limits in the appropriate regimes.
+
+\subsection{Exact decomposition into whole interaction components}
+
+On a time cell $I=[a,b]$ of width $\delta$, define the contact graph of a subset $A$ of particles by the condition
+\begin{equation}
+\text{edge }ij \;\Longleftrightarrow\;
+\min_{0\le u\le \delta}\bigl|X_i^A(u)-X_j^A(u)\bigr|\le \eps,
+\label{eq:contact}
+\end{equation}
+where $X_i^A(u)$ is the trajectory of particle $i$ under the isolated flow of $A$. The connected components of this graph are the \emph{whole interaction components} of the cell.
+
+A \emph{cell diagram} $\gamma=(A;\Gamma_1,\dots,\Gamma_\ell)$ labels a root group $A$ together with $\ell$ successive ``generations'' $\Gamma_g$ of force groups partitioning the remaining labels. Each diagram carries a weight
+\begin{equation}
+w_I(\gamma)=\iota_0\, c_I^R(A)\prod_{g=1}^{\ell}
+\Bigl[\prod_{B\in\Gamma_g} c_I(B)\,\tau_I(\Gamma_{g-1},B)
+\prod_{\{B,C\}\subset\Gamma_g}\alpha_I(B,C)\Bigr],
+\label{eq:weight}
+\end{equation}
+where $\tau_I$ is the contact indicator between two groups, $\alpha_I=1-\tau_I$, $c_I$ the connectivity indicator, and $\iota_0$ the initial-separation indicator; and a sign
+\begin{equation}
+\sigma(\gamma)=(-1)^{\,\sum_{g}|\Gamma_g|}.
+\label{eq:sign}
+\end{equation}
+The central identity is that the signed sum over all diagrams reproduces the exact flow of the cell:
+\begin{equation}
+\mathsf H^I_{R,S}=\sum_{\mathcal U\subset\mathcal P}\mathsf K^I_{R,\,A_0\cup\,\mathcal U},
+\qquad
+\mathsf K^I_{R,A_0\cup\,\mathcal U}=
+\sum_{\mathcal V\subset\mathcal U}(-1)^{|\mathcal U|-|\mathcal V|}
+\mathsf H^I_{R,\,A_0\cup\,\mathcal V},
+\label{eq:exact}
+\end{equation}
+where $\mathsf H$ denotes the exact propagation kernel and $\mathsf K$ the signed diagram sum. Equation~\eqref{eq:exact} is exact for finite $S$; it makes no smallness or factorisation assumption. The only dynamical input is the flow equivalence: if two groups avoid each other throughout the cell, their separate flows coincide with the flow of their union.
+
+\subsection{Centering}
+
+At each layer boundary the factorised (independent) part is subtracted. The forward centering operator $\mathsf M$ and its inverse $\mathsf I$ act on a family of marginals indexed by subsets $R$ as
+\begin{equation}
+\mathcal E_R=\sum_{D\subset R}(-1)^{|D|}\,\iota_D^R\, f_D\, \widetilde F_{R\setminus D},
+\qquad
+\widetilde F_R=\sum_{D\subset R}\iota_D^R\, f_D\, \mathcal E_{R\setminus D},
+\label{eq:center}
+\end{equation}
+where $f_D$ is the reference (mean-field / Boltzmann) marginal and
+\begin{equation}
+\iota_D^R=\prod_{i\in D}\prod_{j\in R\setminus\{i\}} \mathbf 1_{\{|x_i-x_j|>\eps\}}
+\label{eq:iota}
+\end{equation}
+is the separation indicator. The operators $\mathsf M$ and $\mathsf I$ are exact inverses. The purpose of centering is to cancel the percolating (factorised) part of the whole-component expansion, leaving only the connected residual, which is the object that is truncated by depth.
+
+\subsection{Depth hierarchy}
+
+The depth-$p$ solver retains all connected correlation components of size at most $p$ and factorises the remainder. Writing the rescaled factorial density as a sum over connected components of increasing order,
+\begin{equation}
+F_s^\eps(t)=f(t)^{\otimes s}+\sum_{h\ge 1} C_h(t),
+\label{eq:depth}
+\end{equation}
+the depth-$p$ approximation is the truncation $\sum_{h\le p}C_h$. The zeroth order $C_0=f^{\otimes s}$ is the molecular-chaos (hard) or mean-field (soft) state; the higher $C_h$ are the connected correlations added back. The error rate (the decay of $\|C_h\|$ with $h$) is left as an open question, discussed in Sec.~\ref{sec:disc}.
+
+\subsection{Hard / short-range potentials}
+
+\emph{Depth 0} is DSMC with the exact binary scattering. The collision rate is the Boltzmann expression
+\begin{equation}
+\nu = \rho \int |v-v_*|\,\sigma(|v-v_*|)\,f(v)\,f(v_*)\; dv\, dv_* ,
+\label{eq:rate}
+\end{equation}
+and the deflection angle of a two-body collision with impact parameter $b$ and relative speed $g$ is
+\begin{equation}
+\chi(b,g) = \pi - 2\int_0^{u_{\max}} \frac{du}{\sqrt{1-u^2-4\,\Phi(b/u)/g^2}},
+\qquad u_{\max}=\frac{b}{r_{\min}} .
+\label{eq:chi}
+\end{equation}
+
+\emph{Depth 1} multiplies the collision rate by the contact pair correlation (Enskog)
+\begin{equation}
+\nu \;\to\; \nu\, g(r_c),
+\label{eq:enskog}
+\end{equation}
+where $g(r_c)$ is measured from the equilibrium structure---not a free fit. \emph{Depth 2} adds exact three-body encounters (Sec.~\ref{sec:soft}).
+
+\subsection{Soft / long-range potentials}\label{sec:soft}
+
+\emph{Depth 0} is the Vlasov equation
+\begin{equation}
+\frac{\partial f}{\partial t} + v\cdot\nabla f + F[f]\cdot\nabla_v f = 0 ,
+\label{eq:vlasov}
+\end{equation}
+with the mean-field force
+\begin{equation}
+F[f](x) = -\nabla_x\int \Phi_{\rm tail}(|x-y|)\, n(y)\, dy .
+\label{eq:mf}
+\end{equation}
+The binary collision term is empty: soft collisions are already mean-field-like, and the first non-trivial correction is the ternary term at depth 2. A connected component of size 3 (three particles in contact and mutually approaching) is integrated exactly as an isolated three-body system,
+\begin{equation}
+\ddot x_i = -\sum_{j\neq i}\nabla\Phi_{\rm core}(|x_i-x_j|),\qquad i=1,2,3,
+\label{eq:threebody}
+\end{equation}
+rather than decomposed into pairwise scatterings. The three-body integration is energy-conserving and inexpensive (a few hundred substeps per encounter).
+
+\subsection{Potential splitting}
+
+The potential is split at its characteristic width $S$:
+\begin{equation}
+\Phi(r) = \Phi_{\rm core}(r) + \Phi_{\rm tail}(r), \qquad
+\Phi_{\rm core} = \Phi\,e^{-r^2/r_c^2}, \quad
+\Phi_{\rm tail} = \Phi\,(1-e^{-r^2/r_c^2}), \quad r_c = S .
+\label{eq:split}
+\end{equation}
+The tail is handled by the $O(N)$ fast-Fourier-transform mean field. Discretising the density on a $M\times M$ grid and writing $\hat n(k)=\sum_j e^{-ik\cdot x_j}$, the mean-field force is computed as
+\begin{equation}
+\hat F(k) = -ik\,\hat\Phi_{\rm tail}(k)\,\hat n(k),
+\label{eq:fft}
+\end{equation}
+followed by an inverse transform and interpolation to the particle positions. The core is handled by the discrete corrections (collisions or three-body integration). This Ewald-style splitting \cite{Ewald21} removes the double-counting of the short-range force that otherwise appears when a full-potential mean field is combined with discrete collisions; the optimal split radius is found to be $r_c=S$.
+
+\subsection{Algorithm}
+
+For a soft potential the depth-2 solver proceeds, per time step of length $\Delta t$, as:
+\begin{enumerate}
+\item deposit particles onto the grid and compute the mean-field force via Eq.~\eqref{eq:fft};
+\item kick velocities by $\tfrac12\Delta t\, F^{\rm mf}$;
+\item find connected components of the encounter graph (contact \emph{and} approaching);
+\item for each component: size 1 --- nothing; size 2 --- exact binary scattering; size 3 --- exact three-body integration, Eq.~\eqref{eq:threebody}; size $\ge4$ --- decompose into pairwise scatterings;
+\item drift positions; recompute the mean field; kick by $\tfrac12\Delta t\, F^{\rm mf}$.
+\end{enumerate}
+The hard-potential solver is analogous, with the Boltzmann collision step Eq.~\eqref{eq:rate}--\eqref{eq:chi} replacing the mean field at depth 0.
+
+\section{Results}
+
+\subsection{Hard potential: depth-1 (Enskog) correction}
+
+Two-dimensional WCA, collision rate at $\rho=0.3$. The depth-1 correction closes two-thirds of the gap with no fitted parameters (Table~\ref{tab:hard}, Figure~\ref{fig:hard}).
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lc}
+\toprule
+solver & collision-rate error \\
+\midrule
+depth 0 (molecular chaos) & $+26.8\%$ \\
+depth 1 ($\times\,g(r_c)$, Enskog) & $+8.6\%$ \\
+\bottomrule
+\end{tabular}
+\caption{Hard potential (WCA): depth-1 correction.}
+\label{tab:hard}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.55\textwidth]{figs/fig2_hard_depth1.png}
+\caption{Hard potential: depth-1 correction.}
+\label{fig:hard}
+\end{figure}
+
+\subsection{Soft potential: depth-2 (ternary) correction}
+
+Two-dimensional Gaussian repulsion, density-bump relaxation, split radius $r_c=S$. The ternary correction is essential; the binary $\chi$ term is empty (depth 1 = depth 0). Across seeds the depth-2 error against MD is a few percent (fourfold smaller than the bare mean field). Figure~\ref{fig:soft} shows the time evolution of the centre-half particle count for the three solvers.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.6\textwidth]{figs/fig3_soft_depth2.png}
+\caption{Soft potential: the depth-2 (ternary) correction brings the Vlasov solver close to MD, whereas the bare mean field (depth 0) barely evolves.}
+\label{fig:soft}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.6\textwidth]{figs/fig4_split.png}
+\caption{Optimal split radius equals the potential width $S$.}
+\label{fig:split}
+\end{figure}
+
+\subsection{Cost scaling}
+
+Soft long-range potential, single Vlasov step (NVIDIA RTX 2060, CuPy). The cost is dominated by the FFT, which is independent of $N$, so the collective part scales sublinearly (Figure~\ref{fig:cost}).
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.6\textwidth]{figs/fig5_cost.png}
+\caption{Sublinear GPU scaling of the Vlasov step.}
+\label{fig:cost}
+\end{figure}
+
+\subsection{Applications}
+
+Figure~\ref{fig:five} shows five long-range problems solved with the $O(N)$ mean-field solver.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.95\textwidth]{figs/fig6_directions.png}
+\caption{Five long-range problems: (a) QSS Fermi--Dirac distribution (kurtosis 2.67), (b) symmetric-electrolyte ion pairing, (c) SALR cluster size versus repulsion range, (d) dipolar demagnetisation, (e) long-range nucleation (spinodal).}
+\label{fig:five}
+\end{figure}
+
+\section{Discussion}\label{sec:disc}
+
+\emph{Advantages.} The method unifies DSMC, Vlasov, and MD under one depth parameter; the zeroth order is chosen automatically by the potential range; and the $O(N)$ mean field with sublinear GPU scaling makes long-range soft matter tractable at $N\sim10^7$, where MD is prohibitive.
+
+\emph{Limitations (stated honestly).}
+(1) The depth-versus-error rate is not established. The source paper's bound $\lambda=CT/\sqrt{L}$ requires $L>(CT)^2 e^{40}$ (a proof relaxation) \cite{OpenAI26}, unusable at finite resolution. Empirically the corrections converge (depth 2 reduces the error fourfold), but a clean rate remains open.
+(2) The depth-$k$ corrections are known physics (Enskog, ternary); the novel part is the framework (potential-dependent zeroth order, systematic depth truncation, potential splitting) and its connection to the incomplete-relaxation problem \cite{Konishi15,Teles25}.
+(3) The speedup is measured against a naive MD implementation, not a production Ewald / Poisson--Boltzmann solver.
+
+\section{Conclusion}
+
+We have constructed and verified a depth-truncated kinetic method for long-range interacting systems. Its zeroth order is set by the potential range, correlations are added back through a systematic depth hierarchy built on an exact whole-component decomposition and a centering operation, and an Ewald-style potential splitting gives an $O(N)$, GPU-friendly collective part. The method reduces a hard-potential collision-rate error from 26.8\% to 8.6\% with no fitted parameters and reduces the soft-potential density-relaxation error fourfold. The principal open problem is the depth-versus-error rate.
+
+\begin{thebibliography}{99}
+
+\bibitem{Bird94} G.~A. Bird, \emph{Molecular Gas Dynamics and the Direct Simulation Monte Carlo Method}, Clarendon Press, Oxford (1994).
+
+\bibitem{Vlasov38} A.~A. Vlasov, Zh. Eksp. Teor. Fiz. \textbf{8}, 291 (1938). [Engl.\ transl.: Sov.\ Phys.\ Usp.\ \textbf{10}, 721 (1968)].
+
+\bibitem{Lanford75} O.~E. Lanford III, Time evolution of large classical systems, in \emph{Lecture Notes in Physics} \textbf{38}, 1--111, Springer (1975).
+
+\bibitem{Chapman70} S.~Chapman and T.~G. Cowling, \emph{The Mathematical Theory of Non-Uniform Gases}, 3rd ed., Cambridge University Press (1970).
+
+\bibitem{Ewald21} P.~P. Ewald, Ann. Phys. \textbf{369}, 253--287 (1921).
+
+\bibitem{LB67} D.~Lynden-Bell, Mon. Not. R. Astron. Soc. \textbf{136}, 101--121 (1967).
+
+\bibitem{Antoni95} M.~Antoni and S.~Ruffo, Phys. Rev. E \textbf{52}, 2361 (1995).
+
+\bibitem{CDR09} A.~Campa, T.~Dauxois, and S.~Ruffo, Phys. Rep. \textbf{480}, 57--159 (2009).
+
+\bibitem{Levin14} Y.~Levin, R.~Pakter, F.~B. Rizzato, T.~N. Teles, and F.~P.~C. Benetti, Phys. Rep. \textbf{535}, 1--60 (2014).
+
+\bibitem{Konishi15} E.~Konishi and M.~Sakagami, Phys. Rev. E \textbf{91}, 032144 (2015).
+
+\bibitem{Teles25} T.~N. Teles, R.~Pakter, and Y.~Levin, J. Stat. Mech. \textbf{2025}, 073205 (2025).
+
+\bibitem{AntoniazziPRL07} A.~Antoniazzi, D.~Fanelli, S.~Ruffo, and Y.~Y. Yamaguchi, Phys. Rev. Lett. \textbf{99}, 040601 (2007).
+
+\bibitem{AntoniazziPRE07} A.~Antoniazzi, D.~Fanelli, J.~Barr\'e, P.~H. Chavanis, T.~Dauxois, and S.~Ruffo, Phys. Rev. E \textbf{75}, 011112 (2007).
+
+\bibitem{OpenAI26} OpenAI Math, \emph{The Boltzmann--Grad limit for stable radial potentials on regular kinetic intervals}, manuscript \#364 (2026), openai/math (unreviewed preprint).
+
+\end{thebibliography}
+
+\end{document}
